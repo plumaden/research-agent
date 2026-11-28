@@ -9,6 +9,11 @@ plumaden-research "How do independent creators price premium posts?" \
   --budget 2 --max-price 0.5 --out report.md --log run.json
 ```
 
+Plumaden is in a public testnet preview at [qa.plumaden.io](https://qa.plumaden.io),
+which is also this agent's default site. Payments there use Algorand testnet
+funds, which have no value. The site's walkthrough of this template is
+[Build a research agent](https://qa.plumaden.io/help/build-a-research-agent/).
+
 It is meant to be copied and changed: click **Use this template** on GitHub, or
 clone it. The parts:
 
@@ -106,7 +111,7 @@ the payer's `approve` hook.
 **Prefer a human approving each purchase?** You don't need this package: connect
 your MCP host (Claude Code, Codex, Claude.ai) to Plumaden's remote MCP server at
 `/mcp/`. It browses and buys too, and every purchase ends with a QR code the
-human approves in their wallet. See [Connect Claude to Plumaden](https://plumaden.io/help/connect-claude/).
+human approves in their wallet. See [Connect Claude to Plumaden](https://qa.plumaden.io/help/connect-claude/).
 
 ## Tests
 

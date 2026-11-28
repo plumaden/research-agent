@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://plumaden.io/help/build-a-research-agent/"
+Homepage = "https://qa.plumaden.io/help/build-a-research-agent/"
 Source = "https://github.com/plumaden/research-agent"
 Issues = "https://github.com/plumaden/research-agent/issues"
 
