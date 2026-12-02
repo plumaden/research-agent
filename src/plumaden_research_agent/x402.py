@@ -13,11 +13,12 @@ Money safety rules, the same as the JS client:
 
 - at most one transaction is signed per purchase;
 - a payment over the caller's per-asset cap, to an untrusted recipient or the
-  zero address, or on a
-  network other than the wallet's is refused *before* signing;
+  zero address, with a fee over ``max_fee``, from a malformed challenge, or on
+  a network other than the wallet's is refused *before* signing;
 - after a network error the identical signed request (same Idempotency-Key) is
   re-sent once, which the server settles at most once;
-- on ``payment_in_doubt`` or ``purchase_in_flight`` nothing new is signed: the
+- on a 5xx or an in-doubt answer (``IN_DOUBT_CODES``: ``payment_in_doubt``,
+  ``purchase_in_flight``, ``settlement_failed``, ...) nothing new is signed: the
   caller gets the tx id and the signed header, and ``X402Payer.replay`` re-sends
   exactly that payment.
 """
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +35,7 @@ from typing import Any
 
 import httpx
 from algosdk import encoding, transaction
+from algosdk.atomic_transaction_composer import AccountTransactionSigner
 
 X402_VERSION = 2
 NOTE_PREFIX = "x402-payment-v2:"
@@ -48,7 +51,27 @@ RECEIPT_HEADER = "X-Payment-Response"
 ZERO_ADDRESS = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ"
 
 # Server answers that mean "a payment may already be on-chain": never re-sign.
-IN_DOUBT_CODES = frozenset({"payment_in_doubt", "purchase_in_flight", "idempotency_in_flight"})
+# ``settlement_failed`` means it *is* on-chain but unrecorded; replaying the same
+# signed transaction retries the recording (docs: X402_PROTOCOL.md, error codes).
+IN_DOUBT_CODES = frozenset(
+    {
+        "payment_in_doubt",
+        "purchase_in_flight",
+        "idempotency_in_flight",
+        "settlement_failed",
+        "reconciliation_miss",
+    }
+)
+
+# The highest fee signed by default, in microALGO. Algorand's minimum is 1000; a
+# higher suggested fee means congestion or a misbehaving algod.
+DEFAULT_MAX_FEE = 10_000
+
+# Algorand caps a transaction note at 1024 bytes.
+MAX_NOTE_BYTES = 1024
+
+# ASCII digits only: str.isdigit() also accepts "²" and other digits int() rejects.
+_DIGITS = re.compile(r"[0-9]+")
 
 
 class PaymentRefusedError(Exception):
@@ -181,13 +204,20 @@ def _well_formed(entry: Any) -> bool:
         return False
     if not all(isinstance(entry.get(k), str) and entry[k] for k in ("scheme", "network", "payTo")):
         return False
+    if not encoding.is_valid_address(entry["payTo"]):
+        return False
     amount, asset = entry.get("amount"), entry.get("asset")
     if not isinstance(amount, (str, int)) or isinstance(amount, bool):
         return False
-    if not str(amount).isdigit() or not str(asset).isdigit():
+    if isinstance(asset, bool) or not isinstance(asset, (str, int)):
+        return False
+    if not _DIGITS.fullmatch(str(amount)) or not _DIGITS.fullmatch(str(asset)):
         return False
     extra = entry.get("extra")
-    return extra is None or isinstance(extra, dict)
+    if extra is not None and not isinstance(extra, dict):
+        return False
+    note = binding_note(entry)
+    return note is None or len(note) <= MAX_NOTE_BYTES
 
 
 @dataclass(frozen=True)
@@ -205,31 +235,56 @@ class Signer:
         return cls(address=account.address_from_private_key(key), private_key=key)
 
 
-def create_payment_signature(
+def build_transaction(
     *,
-    payment_required: Mapping[str, Any],
     requirement: Mapping[str, Any],
-    signer: Signer,
+    sender: str,
     suggested_params: transaction.SuggestedParams,
-) -> tuple[str, str]:
-    """Sign one payment option. Returns ``(PAYMENT-SIGNATURE value, tx id)``."""
+    max_fee: int = DEFAULT_MAX_FEE,
+) -> transaction.Transaction:
+    """The unsigned payment for one option; refuses a fee above ``max_fee``."""
     note = binding_note(requirement)
     amount = int(requirement["amount"])
     txn: transaction.Transaction
     if str(requirement.get("asset")) == NATIVE_ASSET:
         txn = transaction.PaymentTxn(
-            signer.address, suggested_params, requirement["payTo"], amount, note=note
+            sender, suggested_params, requirement["payTo"], amount, note=note
         )
     else:
         txn = transaction.AssetTransferTxn(
-            signer.address,
+            sender,
             suggested_params,
             requirement["payTo"],
             amount,
             int(requirement["asset"]),
             note=note,
         )
-    signed = txn.sign(signer.private_key)
+    if txn.fee > max_fee:
+        raise PaymentRefusedError(
+            "fee_over_cap", f"Refusing to sign: fee {txn.fee} microALGO exceeds {max_fee}"
+        )
+    return txn
+
+
+def create_payment_signature(
+    *,
+    payment_required: Mapping[str, Any],
+    requirement: Mapping[str, Any],
+    signer: Signer,
+    suggested_params: transaction.SuggestedParams,
+    max_fee: int = DEFAULT_MAX_FEE,
+) -> tuple[str, str]:
+    """Sign one payment option. Returns ``(PAYMENT-SIGNATURE value, tx id)``.
+
+    Refuses (``fee_over_cap``) rather than sign a fee above ``max_fee`` microALGO.
+    """
+    txn = build_transaction(
+        requirement=requirement,
+        sender=signer.address,
+        suggested_params=suggested_params,
+        max_fee=max_fee,
+    )
+    signed = AccountTransactionSigner(signer.private_key).sign_transactions([txn], [0])[0]
     body: dict[str, Any] = {
         "x402Version": X402_VERSION,
         "scheme": requirement["scheme"],
@@ -282,6 +337,7 @@ class X402Payer:
         prefer_assets: Sequence[str] = (),
         trusted_pay_to: Sequence[str] | None = None,
         approve: ApproveHook | None = None,
+        max_fee: int = DEFAULT_MAX_FEE,
     ) -> None:
         if not max_amount:
             raise TypeError("max_amount is required: a per-payment cap per asset id")
@@ -291,6 +347,7 @@ class X402Payer:
         self.prefer_assets = list(prefer_assets)
         self.trusted_pay_to = list(trusted_pay_to) if trusted_pay_to is not None else None
         self.approve = approve
+        self.max_fee = int(max_fee)
 
     async def get(
         self, client: httpx.AsyncClient, url: str, *, headers: Mapping[str, str] | None = None
@@ -314,6 +371,14 @@ class X402Payer:
             raise PaymentRefusedError(
                 "untrusted_pay_to", f"Refusing to pay {requirement['payTo']}: not trusted"
             )
+        # Build (and fee-check) the transaction before the approve hook, so a
+        # transaction that could never be signed doesn't consume budget.
+        build_transaction(
+            requirement=requirement,
+            sender=self.signer.address,
+            suggested_params=params,
+            max_fee=self.max_fee,
+        )
         if self.approve is not None:
             approved = self.approve(requirement)
             if approved is not None:
@@ -324,6 +389,7 @@ class X402Payer:
             requirement=requirement,
             signer=self.signer,
             suggested_params=params,
+            max_fee=self.max_fee,
         )
         pending = PaymentInDoubtError(
             "not sent yet",

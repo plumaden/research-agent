@@ -9,6 +9,7 @@ re-opens a bought post for the rest of the run.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from dataclasses import dataclass
@@ -73,6 +74,9 @@ class PlumadenClient:
         # Purchases whose outcome is unknown, by slug, kept for replay.
         self.in_doubt: dict[str, PaymentInDoubtError] = {}
         self.bought: dict[str, Article] = {}
+        # One purchase per slug at a time: ADK runs parallel tool calls
+        # concurrently, and two buys of one post must not both sign.
+        self._buy_locks: dict[str, asyncio.Lock] = {}
 
     def post_url(self, slug: str) -> str:
         return f"{self.base_url}/posts/{quote(slug, safe='')}/"
@@ -124,6 +128,11 @@ class PlumadenClient:
         """
         if self.payer is None:
             raise RuntimeError("no wallet configured: this run cannot buy")
+        lock = self._buy_locks.setdefault(slug, asyncio.Lock())
+        async with lock:
+            return await self._buy_locked(slug, self.payer)
+
+    async def _buy_locked(self, slug: str, payer: X402Payer) -> Article:
         if (bought := self.bought.get(slug)) is not None:
             return bought
         url = self._api(f"posts/{quote(slug, safe='')}/")
@@ -133,9 +142,9 @@ class PlumadenClient:
             if (pending := self.in_doubt.get(slug)) is not None:
                 # A payment for this post may already be on-chain: replay that
                 # exact signed request and key, never sign a second payment.
-                paid = await self.payer.replay(self.http, url, pending, headers=headers)
+                paid = await payer.replay(self.http, url, pending, headers=headers)
             else:
-                paid = await self.payer.get(self.http, url, headers=headers)
+                paid = await payer.get(self.http, url, headers=headers)
         except PaymentInDoubtError as exc:
             self.in_doubt[slug] = exc
             raise

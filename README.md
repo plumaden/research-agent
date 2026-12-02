@@ -42,15 +42,24 @@ The agent spends real money on its own. The defaults are built for that:
   to the model as a tool result.
 - **One signature per purchase.** After a network error the identical signed
   request is re-sent once (same `Idempotency-Key`), which the server settles at
-  most once. On `payment_in_doubt` or `purchase_in_flight` nothing new is
-  signed: a later purchase of that post replays the same signed payment and
+  most once. On a 5xx or an in-doubt answer (`payment_in_doubt`,
+  `purchase_in_flight`, `idempotency_in_flight`, `settlement_failed`,
+  `reconciliation_miss`) nothing new is signed: a later purchase of that post replays the same signed payment and
   key, which recovers it without a second charge. A signed payment counts
   against the budget even when the answer is unclear.
 - **Each post is paid for at most once per run.** A bought post is served from
   memory; a refused signed payment is logged with its tx id and only ever
-  replayed, never re-signed.
-- **An untrusted challenge can't crash the run.** A malformed 402 is refused
-  before anything is signed, and the signer's repr never shows its key.
+  replayed, never re-signed. Concurrent purchases of one post (the model may
+  call tools in parallel) wait for each other, so only one is signed.
+- **A capped fee.** A suggested fee above 10,000 microALGO (`max_fee`) is
+  refused before the budget is touched.
+- **An untrusted challenge can't crash the run.** A malformed 402 (a
+  non-integer amount, an invalid `payTo`, a note over 1024 bytes) is refused
+  before anything is signed or budgeted, any other error in a purchase comes
+  back to the model as a tool result, and the signer's repr never shows its key.
+- **The `--log` survives a crash.** It is written even when the run fails, and
+  lists every payment left in doubt with its tx id, `Idempotency-Key` and signed
+  `PAYMENT-SIGNATURE`, so it can still be replayed (never re-signed) later.
 - **Never pays the zero address**, and with `trusted_pay_to` only the
   recipients you list.
 

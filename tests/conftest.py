@@ -8,6 +8,7 @@ import json
 import nacl.signing
 import pytest
 from algosdk import encoding, transaction
+
 from plumaden_research_agent.x402 import Signer
 
 TESTNET_GENESIS = "SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI="
