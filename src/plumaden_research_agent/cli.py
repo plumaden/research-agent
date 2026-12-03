@@ -17,6 +17,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from algosdk.v2client import algod
 
@@ -74,7 +75,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="price purchases but sign nothing")
     parser.add_argument("--out", type=Path, help="write the report here (Markdown)")
     parser.add_argument("--log", type=Path, help="write sources and purchases here (JSON)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # argparse checks `choices` against the command line only, not a default
+    # taken from the environment.
+    args.network = str(args.network).strip().lower()
+    if args.network not in NETWORKS:
+        parser.error(f"PLUMADEN_NETWORK must be one of {', '.join(sorted(NETWORKS))}")
+    return args
 
 
 def build_payer(args: argparse.Namespace, budget: Budget) -> X402Payer | None:
@@ -103,6 +110,26 @@ def build_payer(args: argparse.Namespace, budget: Budget) -> X402Payer | None:
     )
 
 
+def run_log(result: Any, budget: Budget, client: PlumadenClient) -> dict[str, Any]:
+    """Sources, purchases and spend, plus what is needed to replay a payment in doubt."""
+    return {
+        "sources": result.sources if result is not None else [],
+        "purchases": list(budget.purchases),
+        "spent_microalgo": dict(budget.spent),
+        # Replaying exactly this signed payment with this Idempotency-Key is
+        # never charged twice; signing a new one could be.
+        "in_doubt": [
+            {
+                "slug": slug,
+                "tx_id": pending.tx_id,
+                "idempotency_key": pending.idempotency_key,
+                "payment_signature": pending.payment_signature,
+            }
+            for slug, pending in client.in_doubt.items()
+        ],
+    }
+
+
 async def main_async(args: argparse.Namespace) -> int:
     budget = Budget(
         total={NATIVE_ASSET: algo_to_micro(args.budget)},
@@ -113,10 +140,15 @@ async def main_async(args: argparse.Namespace) -> int:
     if payer is None:
         print("No PLUMADEN_AGENT_MNEMONIC set: reading free posts only.", file=sys.stderr)
     client = PlumadenClient(args.base_url, api_key=os.environ.get("PLUMADEN_API_KEY"), payer=payer)
+    result = None
     try:
         result = await run_research(args.question, client, budget, model=args.model)
     finally:
         await client.aclose()
+        # Written even when the run crashes: it is the record of what was
+        # signed, and the only way to replay a payment left in doubt.
+        if args.log:
+            args.log.write_text(json.dumps(run_log(result, budget, client), indent=2) + "\n")
 
     report = result.report or "(the model returned no report)"
     if result.sources:
@@ -128,13 +160,6 @@ async def main_async(args: argparse.Namespace) -> int:
         args.out.write_text(report + "\n")
     else:
         print(report)
-    log = {
-        "sources": result.sources,
-        "purchases": result.purchases,
-        "spent_microalgo": result.spent,
-    }
-    if args.log:
-        args.log.write_text(json.dumps(log, indent=2) + "\n")
     spent = result.spent.get(NATIVE_ASSET, 0) / 1_000_000
     print(f"\nSpent {spent:g} ALGO on {len(result.purchases)} purchase(s).", file=sys.stderr)
     return 0

@@ -7,6 +7,7 @@ import pytest
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
+
 from plumaden_research_agent.agent import run_research
 from plumaden_research_agent.budget import Budget, algo_to_micro
 from plumaden_research_agent.client import PlumadenClient
@@ -334,3 +335,34 @@ def decode_tx_id(request):
 
     body = json.loads(base64.b64decode(request.headers[PAYMENT_SIGNATURE_HEADER]))
     return encoding.msgpack_decode(body["payload"]["paymentGroup"][0]).get_txid()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_buys_of_one_post_sign_one_payment(params_provider):
+    import asyncio
+
+    async def slow_params():
+        await asyncio.sleep(0.01)  # lets the second buy run while the first awaits algod
+        return await params_provider()
+
+    server, budget, client = setup(params=slow_params)
+    first, second = await asyncio.gather(client.buy("deep-dive"), client.buy("deep-dive"))
+    await client.aclose()
+    assert first is second
+    assert len(server.paid) == 1
+    assert budget.spent == {"0": 300_000}
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_in_a_purchase_is_returned_not_raised(params_provider):
+    async def broken():
+        raise ValueError("algod sent nonsense")
+
+    server, budget, client = setup(params=broken)
+    plan = [call("buy_post", slug="deep-dive"), call("read_post", slug="free-guide")]
+    result = await run_research("q", client, budget, model=ScriptedModel(plan=plan))
+    await client.aclose()
+    failed, read = json.loads(result.report.removeprefix("REPORT\n"))
+    assert "algod sent nonsense" in failed["error"]
+    assert read["text"] == "Free guide body."
+    assert server.paid == []

@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 from algosdk import encoding
+
 from plumaden_research_agent.budget import Budget
 from plumaden_research_agent.x402 import (
     PAYMENT_SIGNATURE_HEADER,
@@ -354,3 +355,49 @@ async def test_the_payer_turns_a_malformed_402_into_a_refusal(params_provider):
             await payer(params_provider).get(client, URL)
     assert exc.value.code == "unsupported_challenge"
     assert server.paid == []
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"amount": "²"},  # str.isdigit() accepts it; int() does not
+        {"amount": "1.5"},
+        {"amount": "-1"},
+        {"asset": "usdc"},
+        {"payTo": "NOT-AN-ADDRESS"},
+        {"extra": {"resourceBinding": "x" * 1100}},  # note over Algorand's 1024 bytes
+    ],
+)
+def test_a_malformed_offer_is_refused_not_raised(patch):
+    challenge = payment_required()
+    challenge["accepts"] = [dict(challenge["accepts"][0], **patch)]
+    with pytest.raises(PaymentRefusedError) as exc:
+        select_requirement(challenge, network=TESTNET, max_amount={"0": 10**9})
+    assert exc.value.code == "unsupported_challenge"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["settlement_failed", "reconciliation_miss"])
+async def test_settlement_failures_are_in_doubt_not_plain_answers(params_provider, code):
+    server = Server([httpx.Response(402, json={"code": code})])
+    async with client_for(server) as client:
+        with pytest.raises(PaymentInDoubtError):
+            await payer(params_provider).get(client, URL)
+    assert len(server.paid) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_fee_over_the_cap_is_refused_before_the_budget_is_touched():
+    async def congested():
+        params = suggested_params()
+        params.fee = 1000  # per byte: ~250,000 microALGO for a payment
+        return params
+
+    budget = Budget(total={"0": 50_000_000}, per_purchase={"0": 10_000_000})
+    server = Server()
+    async with client_for(server) as client:
+        with pytest.raises(PaymentRefusedError) as exc:
+            await payer(congested, approve=budget.approve).get(client, URL)
+    assert exc.value.code == "fee_over_cap"
+    assert server.paid == []
+    assert budget.spent == {}

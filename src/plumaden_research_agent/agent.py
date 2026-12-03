@@ -132,6 +132,8 @@ def build_agent(
             return {"refused": exc.code, "reason": str(exc)}
         except httpx.HTTPError as exc:
             return {"error": f"purchase failed: {exc}"}
+        except Exception as exc:  # untrusted server input must not crash the run
+            return {"error": f"purchase failed: {type(exc).__name__}: {exc}"}
         if article.paid_tx_id:
             entry = {
                 "slug": article.slug,
