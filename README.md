@@ -35,7 +35,9 @@ The agent spends real money on its own. The defaults are built for that:
 - **Testnet** unless you pass `--network mainnet` *and* set
   `PLUMADEN_ALLOW_MAINNET=1`. The wallet's network comes from algod's genesis
   hash, and a challenge on any other network is never paid.
-- **A zero budget** unless you pass `--budget`. `--max-price` caps any single post.
+- **A zero budget** unless you pass `--budget`. `--max-price` (default 0.5)
+  caps any single post. Both are in ALGO, and the CLI pays only in ALGO: a post
+  offered only in USDC is refused before anything is signed.
 - **`--dry-run`** prices every purchase and signs nothing.
 - **Limits live in code, not the prompt.** The model decides what to buy;
   `Budget.approve` and `X402Payer` decide whether it may. A refusal is returned
