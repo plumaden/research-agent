@@ -136,7 +136,7 @@ this package signs payments byte-identical to `@plumaden/x402-fetch`'s fixtures
 (copies in [`tests/fixtures/`](tests/fixtures/)), the same payments Plumaden's
 server tests verify.
 
-Why Plumaden needs a resource-binding note that stock x402 clients don't write:
+What the resource-binding note adds to a stock x402 client:
 [`@plumaden/x402-fetch`'s README](https://github.com/plumaden/x402-fetch#why-not-a-stock-x402-client).
 
 ## Issues and security

@@ -16,15 +16,19 @@ from plumaden_research_agent.x402 import (
     binding_note,
     create_payment_signature,
     decode_payment_required,
+    network_for_genesis_hash,
     select_requirement,
 )
 
 from .conftest import (
     BINDING,
     BUYER,
+    MAINNET_CAIP2,
     MAINNET_GENESIS,
     SELLER,
     TESTNET,
+    TESTNET_CAIP2,
+    TESTNET_GENESIS,
     USDC_TESTNET,
     payment_required,
     suggested_params,
@@ -76,6 +80,23 @@ def test_select_refuses(network, caps, code):
     with pytest.raises(PaymentRefusedError) as exc:
         select_requirement(payment_required(), network=network, max_amount=caps)
     assert exc.value.code == code
+
+
+def offered_on(network: str) -> dict:
+    challenge = payment_required()
+    challenge["accepts"] = [{**entry, "network": network} for entry in challenge["accepts"]]
+    return challenge
+
+
+def test_the_network_id_is_the_first_32_characters_of_the_genesis_hash():
+    assert network_for_genesis_hash(TESTNET_GENESIS) == TESTNET_CAIP2
+
+
+@pytest.mark.parametrize("wanted", [TESTNET_CAIP2, TESTNET])
+@pytest.mark.parametrize("offered", [TESTNET_CAIP2, TESTNET])
+def test_select_reads_a_network_id_written_either_way(offered, wanted):
+    picked = select_requirement(offered_on(offered), network=wanted, max_amount={"0": 10_000_000})
+    assert picked["network"] == offered
 
 
 def test_signature_pays_the_offer_with_the_binding_note():
@@ -166,6 +187,27 @@ async def test_a_free_response_passes_through_unpaid(params_provider):
         result = await payer(params_provider).get(client, URL)
     assert result.tx_id is None
     assert result.response.json() == {"free": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network", [TESTNET_CAIP2, TESTNET])
+async def test_pays_in_the_form_the_server_writes(params_provider, network):
+    server = Server(challenge=offered_on(network))
+    async with client_for(server) as client:
+        await payer(params_provider).get(client, URL)
+    body, _ = decode_signature(server.paid[0].headers[PAYMENT_SIGNATURE_HEADER])
+    assert body["network"] == body["accepted"]["network"] == network
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network", [MAINNET_CAIP2, TESTNET_CAIP2[:-1], "algorand:"])
+async def test_never_pays_another_network(params_provider, network):
+    server = Server(challenge=offered_on(network))
+    async with client_for(server) as client:
+        with pytest.raises(PaymentRefusedError) as exc:
+            await payer(params_provider).get(client, URL)
+    assert exc.value.code == "network_mismatch"
+    assert server.paid == []
 
 
 @pytest.mark.asyncio
