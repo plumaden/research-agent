@@ -4,10 +4,10 @@ A Python port of ``@plumaden/x402-fetch`` (github.com/plumaden/x402-fetch). It i
 framework-free on purpose: it depends on ``httpx`` and ``py-algorand-sdk`` only,
 so it drops into any agent framework, or none.
 
-Stock x402 clients sign the right amount to the right address but leave the
-transaction note empty. Plumaden requires the note to name what is being bought
-(``x402-payment-v2:`` + ``extra.resourceBinding``) and refuses the payment
-otherwise. Everything needed comes from the 402's ``PAYMENT-REQUIRED`` header.
+Stock x402 clients sign the right amount to the right address, with a note of
+their own. This one writes the note Plumaden asks for (``x402-payment-v2:`` +
+``extra.resourceBinding``). It names what is being bought, so the payment can buy
+nothing else. Everything needed comes from the 402's ``PAYMENT-REQUIRED`` header.
 
 Money safety rules, the same as the JS client:
 
@@ -142,9 +142,21 @@ def decode_payment_response(header_value: str) -> dict[str, Any]:
     return _b64_json(header_value)
 
 
+# Algorand's network id is its genesis hash, cut to the 32 characters CAIP-2 allows.
+# Servers wrote the whole hash until the official x402 packages refused that.
+_NETWORK_ID_HASH_LENGTH = 32
+_ALGORAND_NETWORK_ID = re.compile(r"(algorand:[A-Za-z0-9+/]{32})(?:[A-Za-z0-9+/]{11}=)?")
+
+
 def network_for_genesis_hash(genesis_hash: str) -> str:
     """CAIP-2 network id for an algod genesis hash (base64)."""
-    return f"algorand:{genesis_hash}"
+    return f"algorand:{genesis_hash[:_NETWORK_ID_HASH_LENGTH]}"
+
+
+def _cut_network_id(network: str) -> str:
+    """The CAIP-2 form of a network id that a server may have written whole."""
+    match = _ALGORAND_NETWORK_ID.fullmatch(network)
+    return match[1] if match else network
 
 
 def binding_note(requirement: Mapping[str, Any]) -> bytes | None:
@@ -174,7 +186,10 @@ def select_requirement(
         raise PaymentRefusedError(
             "unsupported_challenge", "PAYMENT-REQUIRED offers no well-formed payment option"
         )
-    offered = [e for e in entries if e["scheme"] == "exact" and e["network"] == network]
+    wanted = _cut_network_id(network)
+    offered = [
+        e for e in entries if e["scheme"] == "exact" and _cut_network_id(e["network"]) == wanted
+    ]
     if not offered:
         listed = ", ".join(f"{e['scheme']}@{e['network']}" for e in entries)
         raise PaymentRefusedError(
